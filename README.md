@@ -53,6 +53,19 @@ Most current desktop environments and operating systems are fully supported, thi
 > - **Windows**: The mouse cursor will be invisible when sending input to a Windows system if
 > there is no real mouse connected to the machine.
 
+### Keyboard layouts
+
+Keys are normally forwarded by their physical position, so the receiving device's
+keyboard layout decides which character is typed.
+
+When sending from a Wayland device (`libei` or `layer-shell` capture backend) to a **macOS** device,
+keys that type a character are instead forwarded as that character, translated with the sender's
+keyboard layout (similar to Synergy). The Mac then presses whichever key and Shift / Option combination
+types that character on its own layout. This makes e.g. AltGr combinations of a PC layout
+work with the corresponding Mac layout. Shortcuts with Ctrl / Cmd keep working, dead keys
+combine as usual, and characters missing from the Mac layout are typed directly.
+Both devices need a version of Lan Mouse with this feature.
+
 For more detailed information about os support see [Detailed OS Support](#detailed-os-support)
 
 ### Android & IOS

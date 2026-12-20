@@ -246,6 +246,8 @@ impl Emulation for LibeiEmulation {
                     }
                 }
                 KeyboardEvent::Modifiers { .. } => {}
+                // converted to plain key events by `InputEmulation` (no symbol support)
+                KeyboardEvent::Symbol { .. } => {}
             },
         }
         self.context

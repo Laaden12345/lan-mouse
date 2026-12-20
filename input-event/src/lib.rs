@@ -36,6 +36,44 @@ pub enum KeyboardEvent {
         locked: u32,
         group: u32,
     },
+    /// a key press / release together with the character it produces in the
+    /// sender's keyboard layout (similar to how Synergy sends keys).
+    ///
+    /// Receivers that understand symbols type `codepoint` using their own
+    /// layout; others treat this like [`KeyboardEvent::Key`] for `key`.
+    /// The release carries the same symbol as the press.
+    Symbol {
+        time: u32,
+        /// physical key (evdev scancode)
+        key: u32,
+        state: u8,
+        /// unicode codepoint; for dead keys the spacing accent (e.g. `¨`)
+        codepoint: u32,
+        /// whether this is a dead key that combines with the next character
+        dead: bool,
+    },
+}
+
+impl KeyboardEvent {
+    /// physical key and state of key events, regardless of whether they carry a symbol
+    pub fn key_state(&self) -> Option<(u32, u8)> {
+        match *self {
+            KeyboardEvent::Key { key, state, .. } | KeyboardEvent::Symbol { key, state, .. } => {
+                Some((key, state))
+            }
+            KeyboardEvent::Modifiers { .. } => None,
+        }
+    }
+
+    /// the plain key event for this event, dropping any symbol information
+    pub fn without_symbol(self) -> Self {
+        match self {
+            KeyboardEvent::Symbol {
+                time, key, state, ..
+            } => KeyboardEvent::Key { time, key, state },
+            e => e,
+        }
+    }
 }
 
 #[derive(PartialEq, Debug, Clone, Copy)]
@@ -105,6 +143,20 @@ impl Display for KeyboardEvent {
                 f,
                 "modifiers({mods_depressed},{mods_latched},{mods_locked},{group})"
             ),
+            KeyboardEvent::Symbol {
+                key,
+                state,
+                codepoint,
+                dead,
+                ..
+            } => {
+                let sym = char::from_u32(*codepoint).unwrap_or(char::REPLACEMENT_CHARACTER);
+                let dead = if *dead { " dead" } else { "" };
+                match scancode::Linux::try_from(*key) {
+                    Ok(scan) => write!(f, "key({scan:?}, {state}, {sym:?}{dead})"),
+                    Err(_) => write!(f, "key({key}, {state}, {sym:?}{dead})"),
+                }
+            }
         }
     }
 }

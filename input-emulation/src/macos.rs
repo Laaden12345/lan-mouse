@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use tokio::{sync::Notify, task::JoinHandle};
 
 use super::error::MacOSEmulationCreationError;
+use super::macos_layout::LayoutMap;
 
 const DEFAULT_REPEAT_DELAY: Duration = Duration::from_millis(500);
 const DEFAULT_REPEAT_INTERVAL: Duration = Duration::from_millis(32);
@@ -45,6 +46,10 @@ pub(crate) struct MacOSEmulation {
     modifier_state: Rc<Cell<XMods>>,
     /// notify to cancel key repeats
     notify_repeat_task: Arc<Notify>,
+    /// reverse lookup of the Mac keyboard layout for typing symbols
+    layout: LayoutMap,
+    /// whether modifier flags were temporarily changed to type a symbol
+    symbol_flags_active: bool,
 }
 
 /// Maps an evdev button code to the CGEventType used for drag events.
@@ -72,6 +77,8 @@ impl MacOSEmulation {
             repeat_task: None,
             notify_repeat_task: Arc::new(Notify::new()),
             modifier_state: Rc::new(Cell::new(XMods::empty())),
+            layout: LayoutMap::new(),
+            symbol_flags_active: false,
         })
     }
 
@@ -80,12 +87,21 @@ impl MacOSEmulation {
         Some(event.location())
     }
 
-    async fn spawn_repeat_task(&mut self, key: u16) {
+    /// `flags` overrides the modifier flags of the key events (used for symbols,
+    /// whose modifiers are dictated by the Mac layout); `None` uses the current modifiers.
+    async fn spawn_repeat_task(&mut self, key: u16, flags: Option<CGEventFlags>) {
         // there can only be one repeating key and it's
         // always the last to be pressed
         self.cancel_repeat_task().await;
+        let event_flags =
+            move |mods: &Cell<XMods>| flags.unwrap_or_else(|| to_cgevent_flags(mods.get()));
         // initial key event
-        key_event(self.event_source.clone(), key, 1, self.modifier_state.get());
+        key_event(
+            self.event_source.clone(),
+            key,
+            1,
+            event_flags(&self.modifier_state),
+        );
         // repeat task
         let event_source = self.event_source.clone();
         let notify = self.notify_repeat_task.clone();
@@ -97,7 +113,7 @@ impl MacOSEmulation {
             };
             if !stop {
                 loop {
-                    key_event(event_source.clone(), key, 1, modifiers.get());
+                    key_event(event_source.clone(), key, 1, event_flags(&modifiers));
                     tokio::select! {
                         _ = tokio::time::sleep(DEFAULT_REPEAT_INTERVAL) => {},
                         _ = notify.notified() => break,
@@ -105,8 +121,12 @@ impl MacOSEmulation {
                 }
             }
             // release key when cancelled
-            update_modifiers(&modifiers, key as u32, 0);
-            key_event(event_source.clone(), key, 0, modifiers.get());
+            // (symbol keys are never modifiers, and `key` is a Mac keycode
+            // that must not be interpreted as evdev code for them)
+            if flags.is_none() {
+                update_modifiers(&modifiers, key as u32, 0);
+            }
+            key_event(event_source.clone(), key, 0, event_flags(&modifiers));
         });
         self.repeat_task = Some(repeat_task);
     }
@@ -117,9 +137,72 @@ impl MacOSEmulation {
             let _ = task.await;
         }
     }
+
+    /// restore the real modifier flags after typing a symbol
+    fn restore_symbol_flags(&mut self) {
+        if self.symbol_flags_active {
+            self.symbol_flags_active = false;
+            modifier_event(
+                self.event_source.clone(),
+                to_cgevent_flags(self.modifier_state.get()),
+            );
+        }
+    }
+
+    /// Type `ch` with the Mac's own keyboard layout, like Synergy does: find the
+    /// key + Shift/Option combination producing it, keeping Ctrl, Cmd and (left) Alt.
+    async fn press_symbol(&mut self, ch: char, dead: bool) {
+        self.layout.refresh();
+        let Some(combo) = self.layout.lookup(ch, dead) else {
+            // not on the current layout: type the character directly
+            log::debug!("symbol {ch:?} (dead: {dead}) not on the Mac layout, typing as unicode");
+            self.cancel_repeat_task().await;
+            self.restore_symbol_flags();
+            type_unicode(self.event_source.clone(), ch);
+            return;
+        };
+        // Shift and AltGr were consumed by the sender to produce `ch`,
+        // caps lock as well. The Mac layout dictates its own Shift / Option.
+        let kept =
+            self.modifier_state.get() - (XMods::ShiftMask | XMods::LockMask | XMods::Mod5Mask);
+        let mut flags = to_cgevent_flags(kept);
+        if combo.shift {
+            flags |= CGEventFlags::CGEventFlagShift;
+        }
+        if combo.option {
+            flags |= CGEventFlags::CGEventFlagAlternate;
+        }
+        log::debug!(
+            "symbol {ch:?} (dead: {dead}) -> keycode {:#x} {flags:?}",
+            combo.keycode
+        );
+        self.cancel_repeat_task().await;
+        if flags != to_cgevent_flags(self.modifier_state.get()) {
+            modifier_event(self.event_source.clone(), flags);
+            self.symbol_flags_active = true;
+        } else {
+            self.restore_symbol_flags();
+        }
+        self.spawn_repeat_task(combo.keycode, Some(flags)).await;
+    }
 }
 
-fn key_event(event_source: CGEventSource, key: u16, state: u8, modifiers: XMods) {
+/// type a character independent of the keyboard layout
+fn type_unicode(event_source: CGEventSource, ch: char) {
+    let mut buf = [0u16; 2];
+    let utf16 = ch.encode_utf16(&mut buf);
+    for down in [true, false] {
+        let Ok(event) = CGEvent::new_keyboard_event(event_source.clone(), 0, down) else {
+            log::warn!("unable to create key event");
+            return;
+        };
+        event.set_flags(CGEventFlags::empty());
+        event.set_string_from_utf16_unchecked(utf16);
+        event.post(CGEventTapLocation::HID);
+    }
+}
+
+fn key_event(event_source: CGEventSource, key: u16, state: u8, flags: CGEventFlags) {
     let event = match CGEvent::new_keyboard_event(event_source, key, state != 0) {
         Ok(e) => e,
         Err(_) => {
@@ -127,21 +210,20 @@ fn key_event(event_source: CGEventSource, key: u16, state: u8, modifiers: XMods)
             return;
         }
     };
-    event.set_flags(to_cgevent_flags(modifiers));
+    event.set_flags(flags);
     event.post(CGEventTapLocation::HID);
-    log::trace!("key event: {key} {state}");
+    log::trace!("key event: {key} {state} {flags:?}");
 }
 
-fn modifier_event(event_source: CGEventSource, depressed: XMods) {
+fn modifier_event(event_source: CGEventSource, flags: CGEventFlags) {
     let Ok(event) = CGEvent::new(event_source) else {
         log::warn!("could not create CGEvent");
         return;
     };
-    let flags = to_cgevent_flags(depressed);
     event.set_type(CGEventType::FlagsChanged);
     event.set_flags(flags);
     event.post(CGEventTapLocation::HID);
-    log::trace!("modifiers updated: {depressed:?}");
+    log::trace!("modifiers updated: {flags:?}");
 }
 
 fn get_display_at_point(x: CGFloat, y: CGFloat) -> Option<CGDirectDisplayID> {
@@ -423,12 +505,38 @@ impl Emulation for MacOSEmulation {
                     };
                     let is_modifier = update_modifiers(&self.modifier_state, key, state);
                     if is_modifier {
-                        modifier_event(self.event_source.clone(), self.modifier_state.get());
+                        self.symbol_flags_active = false;
+                        modifier_event(
+                            self.event_source.clone(),
+                            to_cgevent_flags(self.modifier_state.get()),
+                        );
+                    } else {
+                        self.restore_symbol_flags();
                     }
                     match state {
                         // pressed
-                        1 => self.spawn_repeat_task(code).await,
+                        1 => self.spawn_repeat_task(code, None).await,
                         _ => self.cancel_repeat_task().await,
+                    }
+                }
+                KeyboardEvent::Symbol {
+                    time: _,
+                    key: _,
+                    state,
+                    codepoint,
+                    dead,
+                } => {
+                    let Some(ch) = char::from_u32(codepoint) else {
+                        log::warn!("invalid symbol {codepoint:#x}");
+                        return Ok(());
+                    };
+                    match state {
+                        // pressed
+                        1 => self.press_symbol(ch, dead).await,
+                        _ => {
+                            self.cancel_repeat_task().await;
+                            self.restore_symbol_flags();
+                        }
                     }
                 }
                 KeyboardEvent::Modifiers {
@@ -438,7 +546,11 @@ impl Emulation for MacOSEmulation {
                     group,
                 } => {
                     set_modifiers(&self.modifier_state, depressed, latched, locked, group);
-                    modifier_event(self.event_source.clone(), self.modifier_state.get());
+                    self.symbol_flags_active = false;
+                    modifier_event(
+                        self.event_source.clone(),
+                        to_cgevent_flags(self.modifier_state.get()),
+                    );
                 }
             },
         }
@@ -451,6 +563,10 @@ impl Emulation for MacOSEmulation {
     async fn destroy(&mut self, _handle: EmulationHandle) {}
 
     async fn terminate(&mut self) {}
+
+    fn supports_symbols(&self) -> bool {
+        true
+    }
 }
 
 fn update_modifiers(modifiers: &Cell<XMods>, key: u32, state: u8) -> bool {
@@ -459,7 +575,9 @@ fn update_modifiers(modifiers: &Cell<XMods>, key: u32, state: u8) -> bool {
             scancode::Linux::KeyLeftShift | scancode::Linux::KeyRightShift => XMods::ShiftMask,
             scancode::Linux::KeyCapsLock => XMods::LockMask,
             scancode::Linux::KeyLeftCtrl | scancode::Linux::KeyRightCtrl => XMods::ControlMask,
-            scancode::Linux::KeyLeftAlt | scancode::Linux::KeyRightalt => XMods::Mod1Mask,
+            scancode::Linux::KeyLeftAlt => XMods::Mod1Mask,
+            // AltGr, matching xkb's Mod5 (ISO_Level3_Shift) in modifier events
+            scancode::Linux::KeyRightalt => XMods::Mod5Mask,
             scancode::Linux::KeyLeftMeta | scancode::Linux::KeyRightmeta => XMods::Mod4Mask,
             _ => XMods::empty(),
         };
@@ -506,7 +624,8 @@ fn to_cgevent_flags(depressed: XMods) -> CGEventFlags {
     if depressed.contains(XMods::ControlMask) {
         flags |= CGEventFlags::CGEventFlagControl;
     }
-    if depressed.contains(XMods::Mod1Mask) {
+    // Alt and AltGr are both Option
+    if depressed.intersects(XMods::Mod1Mask | XMods::Mod5Mask) {
         flags |= CGEventFlags::CGEventFlagAlternate;
     }
     if depressed.contains(XMods::Mod4Mask) {

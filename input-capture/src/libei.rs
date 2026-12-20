@@ -39,7 +39,7 @@ use futures_core::Stream;
 
 use input_event::Event;
 
-use crate::CaptureEvent;
+use crate::{CaptureEvent, xkb::SymbolTranslator};
 
 use super::{
     Capture as LanMouseInputCapture, Position,
@@ -200,6 +200,7 @@ async fn libei_event_handler(
     release_session: Arc<Notify>,
     current_pos: Rc<Cell<Option<Position>>>,
 ) -> Result<(), CaptureError> {
+    let mut symbols = None;
     loop {
         let ei_event = ei_event_stream
             .next()
@@ -207,7 +208,15 @@ async fn libei_event_handler(
             .ok_or(CaptureError::EndOfStream)??;
         log::trace!("from ei: {ei_event:?}");
         let client = current_pos.get();
-        handle_ei_event(ei_event, client, &context, &event_tx, &release_session).await?;
+        handle_ei_event(
+            ei_event,
+            client,
+            &context,
+            &event_tx,
+            &release_session,
+            &mut symbols,
+        )
+        .await?;
     }
 }
 
@@ -544,8 +553,12 @@ async fn handle_ei_event(
     context: &ei::Context,
     event_tx: &Sender<(Position, CaptureEvent)>,
     release_session: &Notify,
+    symbols: &mut Option<SymbolTranslator>,
 ) -> Result<(), CaptureError> {
     match ei_event {
+        EiEvent::DeviceAdded(d) if d.device.has_capability(DeviceCapability::Keyboard) => {
+            *symbols = keymap_translator(&d.device);
+        }
         EiEvent::SeatAdded(s) => {
             s.seat.bind_capabilities(ALL_CAPABILITIES);
             context.flush().map_err(|e| io::Error::new(e.kind(), e))?;
@@ -561,14 +574,44 @@ async fn handle_ei_event(
             return Err(CaptureError::Disconnected(format!("{:?}", d.reason)))
         }
         _ => {
-            if let Some(pos) = current_client {
-                for event in Event::from_ei_event(ei_event) {
+            if let (EiEvent::KeyboardModifiers(m), Some(symbols)) = (&ei_event, symbols.as_mut()) {
+                symbols.update_modifiers(m.depressed, m.latched, m.locked, m.group);
+            }
+            for event in Event::from_ei_event(ei_event) {
+                // translate even without a current client to keep the xkb state in sync
+                let event = match (event, symbols.as_mut()) {
+                    (Event::Keyboard(k), Some(symbols)) => Event::Keyboard(symbols.translate(k)),
+                    (event, _) => event,
+                };
+                if let Some(pos) = current_client {
                     event_tx.send((pos, CaptureEvent::Input(event))).await.expect("no channel");
                 }
             }
         }
     }
     Ok(())
+}
+
+/// symbol translator for the keymap of a keyboard device, if it has one
+fn keymap_translator(device: &reis::event::Device) -> Option<SymbolTranslator> {
+    let Some(keymap) = device.keymap() else {
+        log::warn!("keyboard device without keymap, sending plain keys");
+        return None;
+    };
+    if keymap.type_ != ei::keyboard::KeymapType::Xkb {
+        log::warn!(
+            "unsupported keymap type {:?}, sending plain keys",
+            keymap.type_
+        );
+        return None;
+    }
+    match keymap.fd.try_clone() {
+        Ok(fd) => SymbolTranslator::from_fd(fd, keymap.size as usize),
+        Err(e) => {
+            log::warn!("could not duplicate keymap fd: {e}");
+            None
+        }
+    }
 }
 
 #[async_trait]
