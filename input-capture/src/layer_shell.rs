@@ -63,7 +63,7 @@ use wayland_client::{
 
 use input_event::{Event, KeyboardEvent, PointerEvent};
 
-use crate::{CaptureError, CaptureEvent};
+use crate::{CaptureError, CaptureEvent, xkb::SymbolTranslator};
 
 use super::{
     Capture, Position,
@@ -129,6 +129,8 @@ struct State {
     pending_events: VecDeque<(Position, CaptureEvent)>,
     outputs: Vec<Output>,
     scroll_discrete_pending: bool,
+    /// translates keys to symbols using the compositor's keymap
+    symbols: Option<SymbolTranslator>,
 }
 
 struct Inner {
@@ -337,6 +339,7 @@ impl LayerShellInputCapture {
             pending_events: VecDeque::new(),
             outputs: vec![],
             scroll_discrete_pending: false,
+            symbols: None,
         };
 
         for global in state.global_list.contents().clone_list() {
@@ -834,21 +837,36 @@ impl Dispatch<WlKeyboard, ()> for State {
     ) {
         let window = &app.focused;
         match event {
+            wl_keyboard::Event::Keymap { format, fd, size } => {
+                app.symbols = match format {
+                    WEnum::Value(wl_keyboard::KeymapFormat::XkbV1) => {
+                        SymbolTranslator::from_fd(fd, size as usize)
+                    }
+                    _ => {
+                        log::warn!("unsupported keymap format {format:?}, sending plain keys");
+                        None
+                    }
+                };
+            }
             wl_keyboard::Event::Key {
                 serial: _,
                 time,
                 key,
                 state,
             } => {
+                let event = KeyboardEvent::Key {
+                    time,
+                    key,
+                    state: u32::from(state) as u8,
+                };
+                // translate even without focused window to keep the xkb state in sync
+                let event = match app.symbols.as_mut() {
+                    Some(symbols) => symbols.translate(event),
+                    None => event,
+                };
                 if let Some(window) = window {
-                    app.pending_events.push_back((
-                        window.pos,
-                        CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Key {
-                            time,
-                            key,
-                            state: u32::from(state) as u8,
-                        })),
-                    ));
+                    app.pending_events
+                        .push_back((window.pos, CaptureEvent::Input(Event::Keyboard(event))));
                 }
             }
             wl_keyboard::Event::Modifiers {
@@ -858,6 +876,9 @@ impl Dispatch<WlKeyboard, ()> for State {
                 mods_locked,
                 group,
             } => {
+                if let Some(symbols) = app.symbols.as_mut() {
+                    symbols.update_modifiers(mods_depressed, mods_latched, mods_locked, group);
+                }
                 if let Some(window) = window {
                     app.pending_events.push_back((
                         window.pos,

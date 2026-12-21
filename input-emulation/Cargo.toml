@@ -50,6 +50,7 @@ reis = { version = "0.5.0", features = ["tokio"], optional = true }
 [target.'cfg(target_os="macos")'.dependencies]
 bitflags = "2.6.0"
 core-graphics = { version = "0.25.0", features = ["highsierra"] }
+core-foundation = "0.10.1"
 keycode = "1.0.0"
 
 [target.'cfg(windows)'.dependencies]

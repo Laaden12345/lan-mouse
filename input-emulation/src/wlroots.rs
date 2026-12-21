@@ -244,6 +244,8 @@ impl VirtualInput {
                     self.keyboard
                         .modifiers(mods_depressed, mods_latched, mods_locked, group);
                 }
+                // converted to plain key events by `InputEmulation` (no symbol support)
+                KeyboardEvent::Symbol { .. } => {}
             },
         }
         Ok(())

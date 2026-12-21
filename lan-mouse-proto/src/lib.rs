@@ -113,6 +113,7 @@ pub enum EventType {
     Leave,
     Ack,
     Clipboard,
+    KeyboardSymbol,
 }
 
 impl ProtoEvent {
@@ -128,6 +129,7 @@ impl ProtoEvent {
                 InputEvent::Keyboard(k) => match k {
                     KeyboardEvent::Key { .. } => EventType::KeyboardKey,
                     KeyboardEvent::Modifiers { .. } => EventType::KeyboardModifiers,
+                    KeyboardEvent::Symbol { .. } => EventType::KeyboardSymbol,
                 },
             },
             ProtoEvent::Ping => EventType::Ping,
@@ -185,6 +187,15 @@ impl TryFrom<&[u8]> for ProtoEvent {
                     group: decode_u32(&mut buf)?,
                 },
             ))),
+            EventType::KeyboardSymbol => {
+                Ok(Self::Input(InputEvent::Keyboard(KeyboardEvent::Symbol {
+                    time: decode_u32(&mut buf)?,
+                    key: decode_u32(&mut buf)?,
+                    state: decode_u8(&mut buf)?,
+                    codepoint: decode_u32(&mut buf)?,
+                    dead: decode_u8(&mut buf)? != 0,
+                })))
+            }
             EventType::Ping => Ok(Self::Ping),
             EventType::Pong => Ok(Self::Pong(decode_u8(&mut buf)? != 0)),
             EventType::Enter => Ok(Self::Enter(decode_u8(&mut buf)?.try_into()?)),
@@ -265,6 +276,19 @@ impl From<ProtoEvent> for Vec<u8> {
                             encode_u32(buf, len, locked);
                             encode_u32(buf, len, group);
                         }
+                        KeyboardEvent::Symbol {
+                            time,
+                            key,
+                            state,
+                            codepoint,
+                            dead,
+                        } => {
+                            encode_u32(buf, len, time);
+                            encode_u32(buf, len, key);
+                            encode_u8(buf, len, state);
+                            encode_u32(buf, len, codepoint);
+                            encode_u8(buf, len, dead as u8);
+                        }
                     },
                 },
                 ProtoEvent::Ping => {}
@@ -315,3 +339,41 @@ encode_impl!(u8);
 encode_impl!(u32);
 encode_impl!(i32);
 encode_impl!(f64);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keyboard_symbol_roundtrip() {
+        let event = KeyboardEvent::Symbol {
+            time: 1234,
+            key: 8,
+            state: 1,
+            codepoint: '{' as u32,
+            dead: false,
+        };
+        let buf: Vec<u8> = ProtoEvent::Input(InputEvent::Keyboard(event)).into();
+        assert!(buf.len() <= MAX_EVENT_SIZE);
+        match ProtoEvent::try_from(buf.as_slice()).unwrap() {
+            ProtoEvent::Input(InputEvent::Keyboard(decoded)) => assert_eq!(decoded, event),
+            e => panic!("unexpected event {e:?}"),
+        }
+    }
+
+    #[test]
+    fn keyboard_symbol_dead_roundtrip() {
+        let event = KeyboardEvent::Symbol {
+            time: 0,
+            key: 27,
+            state: 0,
+            codepoint: '¨' as u32,
+            dead: true,
+        };
+        let buf: Vec<u8> = ProtoEvent::Input(InputEvent::Keyboard(event)).into();
+        match ProtoEvent::try_from(buf.as_slice()).unwrap() {
+            ProtoEvent::Input(InputEvent::Keyboard(decoded)) => assert_eq!(decoded, event),
+            e => panic!("unexpected event {e:?}"),
+        }
+    }
+}

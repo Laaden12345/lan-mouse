@@ -69,6 +69,8 @@ impl Emulation for WindowsEmulation {
                     key_event(key, state)
                 }
                 KeyboardEvent::Modifiers { .. } => {}
+                // converted to plain key events by `InputEmulation` (no symbol support)
+                KeyboardEvent::Symbol { .. } => {}
             },
         }
         // FIXME

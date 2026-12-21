@@ -25,6 +25,8 @@ mod libei;
 
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "macos")]
+mod macos_layout;
 
 /// fallback input emulation (logs events)
 mod dummy;
@@ -142,12 +144,23 @@ impl InputEmulation {
         handle: EmulationHandle,
     ) -> Result<(), EmulationError> {
         match event {
-            Event::Keyboard(KeyboardEvent::Key { key, state, .. }) => {
-                // prevent double pressed / released keys
-                if self.update_pressed_keys(handle, key, state) {
-                    self.emulation.consume(event, handle).await?;
+            Event::Keyboard(k) => {
+                // backends that can't type symbols get the plain key event
+                let k = if self.emulation.supports_symbols() {
+                    k
+                } else {
+                    k.without_symbol()
+                };
+                match k.key_state() {
+                    // prevent double pressed / released keys
+                    Some((key, state)) => {
+                        if self.update_pressed_keys(handle, key, state) {
+                            self.emulation.consume(Event::Keyboard(k), handle).await?;
+                        }
+                        Ok(())
+                    }
+                    None => self.emulation.consume(Event::Keyboard(k), handle).await,
                 }
-                Ok(())
             }
             _ => self.emulation.consume(event, handle).await,
         }
@@ -237,4 +250,9 @@ trait Emulation: Send {
     async fn create(&mut self, handle: EmulationHandle);
     async fn destroy(&mut self, handle: EmulationHandle);
     async fn terminate(&mut self);
+    /// whether [`KeyboardEvent::Symbol`] events are typed by symbol.
+    /// If not, they are converted to plain [`KeyboardEvent::Key`] events.
+    fn supports_symbols(&self) -> bool {
+        false
+    }
 }

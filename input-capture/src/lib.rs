@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use futures_core::Stream;
 
-use input_event::{Event, KeyboardEvent, scancode};
+use input_event::{Event, scancode};
 
 pub use error::{CaptureCreationError, CaptureError, InputCaptureError};
 
@@ -29,6 +29,13 @@ mod windows;
 
 #[cfg(all(unix, feature = "x11", not(target_os = "macos")))]
 mod x11;
+
+#[cfg(all(
+    unix,
+    any(feature = "layer_shell", feature = "libei"),
+    not(target_os = "macos")
+))]
+mod xkb;
 
 /// fallback input capture (does not produce events)
 mod dummy;
@@ -231,8 +238,10 @@ impl Stream for InputCapture {
         };
 
         // handle key presses
-        if let CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Key { key, state, .. })) = event {
-            self.update_pressed_keys(key, state);
+        if let CaptureEvent::Input(Event::Keyboard(k)) = event {
+            if let Some((key, state)) = k.key_state() {
+                self.update_pressed_keys(key, state);
+            }
         }
 
         let len = self

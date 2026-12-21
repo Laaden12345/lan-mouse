@@ -145,6 +145,8 @@ impl Emulation for DesktopPortalEmulation {
                     KeyboardEvent::Modifiers { .. } => {
                         // ignore
                     }
+                    // converted to plain key events by `InputEmulation` (no symbol support)
+                    KeyboardEvent::Symbol { .. } => {}
                 }
             }
         }
