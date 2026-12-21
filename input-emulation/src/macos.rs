@@ -120,12 +120,11 @@ impl MacOSEmulation {
                     }
                 }
             }
-            // release key when cancelled
-            // (symbol keys are never modifiers, and `key` is a Mac keycode
-            // that must not be interpreted as evdev code for them)
-            if flags.is_none() {
-                update_modifiers(&modifiers, key as u32, 0);
-            }
+            // release key when cancelled.
+            // The modifier state is not touched here: real releases already updated
+            // it in `consume`, and a key cancelled by the next key press is still held.
+            // (`key` is a Mac keycode, so it must not be passed to `update_modifiers`,
+            // which expects evdev codes: Mac left Shift (56) is evdev left Alt (56).)
             key_event(event_source.clone(), key, 0, event_flags(&modifiers));
         });
         self.repeat_task = Some(repeat_task);
