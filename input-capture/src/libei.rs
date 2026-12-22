@@ -37,7 +37,7 @@ use tokio_util::sync::CancellationToken;
 
 use futures_core::Stream;
 
-use input_event::Event;
+use input_event::{Event, PointerEvent};
 
 use crate::{CaptureEvent, xkb::SymbolTranslator};
 
@@ -201,6 +201,7 @@ async fn libei_event_handler(
     current_pos: Rc<Cell<Option<Position>>>,
 ) -> Result<(), CaptureError> {
     let mut symbols = None;
+    let mut scroll = ScrollFrame::default();
     loop {
         let ei_event = ei_event_stream
             .next()
@@ -215,6 +216,7 @@ async fn libei_event_handler(
             &event_tx,
             &release_session,
             &mut symbols,
+            &mut scroll,
         )
         .await?;
     }
@@ -554,7 +556,28 @@ async fn handle_ei_event(
     event_tx: &Sender<(Position, CaptureEvent)>,
     release_session: &Notify,
     symbols: &mut Option<SymbolTranslator>,
+    scroll: &mut ScrollFrame,
 ) -> Result<(), CaptureError> {
+    // scroll events are collected until the end of their frame, see `ScrollFrame`
+    let scroll_events = match &ei_event {
+        EiEvent::ScrollDelta(d) => {
+            scroll.delta(d.dx, d.dy);
+            return Ok(());
+        }
+        EiEvent::ScrollDiscrete(d) => {
+            scroll.discrete(d.discrete_dx, d.discrete_dy);
+            return Ok(());
+        }
+        _ => scroll.flush(),
+    };
+    if let Some(pos) = current_client {
+        for event in scroll_events {
+            event_tx
+                .send((pos, CaptureEvent::Input(event)))
+                .await
+                .expect("no channel");
+        }
+    }
     match ei_event {
         EiEvent::DeviceAdded(d) if d.device.has_capability(DeviceCapability::Keyboard) => {
             *symbols = keymap_translator(&d.device);
@@ -590,6 +613,75 @@ async fn handle_ei_event(
         }
     }
     Ok(())
+}
+
+/// Scroll events of one frame.
+///
+/// A wheel notch arrives as a discrete event (120 per notch) accompanied by
+/// the same motion in pixels. Only one of them is forwarded, otherwise the
+/// receiver scrolls twice.
+///
+/// Hyprland up to at least 0.57.2 sends the pixel value (15 per notch) as
+/// the discrete value as well. A real discrete value is 8 times the pixel
+/// value, so equal non-zero values identify this and the discrete value is
+/// scaled up to 120 per notch.
+#[derive(Default)]
+struct ScrollFrame {
+    delta: Option<(f32, f32)>,
+    discrete: Option<(i32, i32)>,
+}
+
+impl ScrollFrame {
+    fn delta(&mut self, dx: f32, dy: f32) {
+        let (x, y) = self.delta.get_or_insert((0., 0.));
+        *x += dx;
+        *y += dy;
+    }
+
+    fn discrete(&mut self, dx: i32, dy: i32) {
+        let (x, y) = self.discrete.get_or_insert((0, 0));
+        *x += dx;
+        *y += dy;
+    }
+
+    /// pointer events for the collected scroll events
+    fn flush(&mut self) -> Vec<Event> {
+        let (delta, discrete) = (self.delta.take(), self.discrete.take());
+        match (delta, discrete) {
+            (delta, Some((dx, dy))) => {
+                let fix = |discrete: i32, delta: f32| {
+                    if discrete != 0 && discrete as f32 == delta {
+                        discrete * 8
+                    } else {
+                        discrete
+                    }
+                };
+                let (dx, dy) = match delta {
+                    Some((px, py)) => (fix(dx, px), fix(dy, py)),
+                    None => (dx, dy),
+                };
+                [(0, dy), (1, dx)]
+                    .into_iter()
+                    .filter(|&(_, v)| v != 0)
+                    .map(|(axis, value)| {
+                        Event::Pointer(PointerEvent::AxisDiscrete120 { axis, value })
+                    })
+                    .collect()
+            }
+            (Some((dx, dy)), None) => [(0, dy), (1, dx)]
+                .into_iter()
+                .filter(|&(_, v)| v != 0.)
+                .map(|(axis, value)| {
+                    Event::Pointer(PointerEvent::Axis {
+                        time: 0,
+                        axis,
+                        value: value as f64,
+                    })
+                })
+                .collect(),
+            (None, None) => vec![],
+        }
+    }
 }
 
 /// symbol translator for the keymap of a keyboard device, if it has one
@@ -672,5 +764,59 @@ impl Stream for LibeiInputCapture {
             },
             Poll::Pending => self.event_rx.poll_recv(cx).map(|e| e.map(Result::Ok)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn flush(scroll: &mut ScrollFrame) -> Vec<(u8, f64)> {
+        scroll
+            .flush()
+            .into_iter()
+            .map(|e| match e {
+                Event::Pointer(PointerEvent::Axis { axis, value, .. }) => (axis, value),
+                Event::Pointer(PointerEvent::AxisDiscrete120 { axis, value }) => {
+                    (axis + 10, value as f64)
+                }
+                e => panic!("unexpected event {e:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn wheel_notch_forwards_discrete_only() {
+        let mut scroll = ScrollFrame::default();
+        scroll.delta(0., -15.);
+        scroll.discrete(0, -120);
+        assert_eq!(flush(&mut scroll), vec![(10, -120.)]);
+        assert!(flush(&mut scroll).is_empty());
+    }
+
+    #[test]
+    fn hyprland_discrete_pixel_value_is_scaled() {
+        let mut scroll = ScrollFrame::default();
+        scroll.delta(0., -15.);
+        scroll.discrete(0, -15);
+        assert_eq!(flush(&mut scroll), vec![(10, -120.)]);
+        scroll.delta(15., 0.);
+        scroll.discrete(15, 0);
+        assert_eq!(flush(&mut scroll), vec![(11, 120.)]);
+    }
+
+    #[test]
+    fn high_resolution_wheel_is_not_scaled() {
+        let mut scroll = ScrollFrame::default();
+        scroll.delta(0., -1.875);
+        scroll.discrete(0, -15);
+        assert_eq!(flush(&mut scroll), vec![(10, -15.)]);
+    }
+
+    #[test]
+    fn touchpad_forwards_pixels() {
+        let mut scroll = ScrollFrame::default();
+        scroll.delta(2.5, -4.);
+        assert_eq!(flush(&mut scroll), vec![(0, -4.), (1, 2.5)]);
     }
 }
